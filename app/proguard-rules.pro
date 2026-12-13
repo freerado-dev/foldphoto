@@ -1,0 +1,1 @@
+-keep class sk.fold.photo.MainActivity
