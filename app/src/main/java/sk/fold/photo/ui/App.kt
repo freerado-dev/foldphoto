@@ -97,6 +97,7 @@ private fun Empty(onPick: () -> Unit) {
 private fun Editor(vm: PhotoViewModel, onPick: () -> Unit, onShare: (List<Uri>) -> Unit) {
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val wide = maxWidth >= 600.dp
+        val panelMax = maxHeight * 0.48f
         if (wide) {
             Row(Modifier.fillMaxSize().padding(12.dp)) {
                 Column(Modifier.weight(1f).fillMaxHeight()) {
@@ -110,7 +111,7 @@ private fun Editor(vm: PhotoViewModel, onPick: () -> Unit, onShare: (List<Uri>) 
             Column(Modifier.fillMaxSize().padding(8.dp)) {
                 Viewer(vm, Modifier.weight(1f).fillMaxWidth())
                 Thumbs(vm)
-                Controls(vm, onPick, onShare, Modifier.fillMaxWidth().heightIn(max = maxHeight * 0.48f))
+                Controls(vm, onPick, onShare, Modifier.fillMaxWidth().heightIn(max = panelMax))
             }
         }
     }
