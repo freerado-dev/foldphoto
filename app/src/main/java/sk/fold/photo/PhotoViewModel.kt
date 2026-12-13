@@ -21,9 +21,13 @@ import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import sk.fold.photo.dsp.Adjust
+import sk.fold.photo.dsp.Planes
 import sk.fold.photo.dsp.Processor
+import sk.fold.photo.dsp.Tone
 import sk.fold.photo.dsp.Report
 import sk.fold.photo.dsp.Settings
 import kotlin.math.sqrt
@@ -41,8 +45,24 @@ class PhotoViewModel(app: Application) : AndroidViewModel(app) {
     var progress by mutableStateOf<String?>(null); private set
     var message by mutableStateOf<String?>(null)
     val thumbs = mutableStateMapOf<Uri, Bitmap>()
+    /** Hodnoty, ktoré navrhla automatika pre aktuálnu fotku. */
+    var autoAdj by mutableStateOf(Adjust()); private set
 
     private var job: Job? = null
+    private var planes: Planes? = null
+    private val tick = MutableStateFlow(0)
+
+    init {
+        // Rýchle prekresľovanie pri ťahaní posuvníkov – vždy len posledný stav.
+        viewModelScope.launch(Dispatchers.Default) {
+            tick.collect {
+                val p = planes ?: return@collect
+                val a = settings.adj
+                val bmp = Processor.render(p, a)
+                withContext(Dispatchers.Main) { if (planes === p) processed = bmp }
+            }
+        }
+    }
 
     fun open(list: List<Uri>) {
         if (list.isEmpty()) return
@@ -56,30 +76,51 @@ class PhotoViewModel(app: Application) : AndroidViewModel(app) {
 
     fun select(i: Int) {
         index = i
-        original = null; processed = null; report = null
+        original = null; processed = null; report = null; planes = null
         job?.cancel()
         job = viewModelScope.launch {
             busy = true
             val bmp = withContext(Dispatchers.IO) { runCatching { decode(uris[i], PREVIEW_PIXELS) }.getOrNull() }
             if (bmp == null) { busy = false; message = "Fotku sa nepodarilo otvoriť"; return@launch }
             original = bmp
-            runPreview(0)
+            clean(newPhoto = true)
         }
     }
 
+    /** Zmena posuvníkov. Úpravy farieb a svetla sa prekreslia hneď, čistenie s oneskorením. */
     fun update(s: Settings) {
+        val old = settings
         settings = s
-        job?.cancel()
-        job = viewModelScope.launch { runPreview(250) }
+        if (s.noise != old.noise || s.screen != old.screen || s.sharpen != old.sharpen) {
+            job?.cancel()
+            job = viewModelScope.launch { delay(250); clean(newPhoto = false) }
+        } else if (s.adj != old.adj) {
+            tick.value++
+        }
     }
 
-    private suspend fun runPreview(debounce: Long) {
+    fun setAdjust(a: Adjust) = update(settings.copy(adj = a.clamped()))
+
+    /** Zapne/vypne automatiku. */
+    fun setAuto(on: Boolean) = update(settings.copy(autoTone = on, adj = if (on) autoAdj else Adjust()))
+
+    /** Všetko späť na automatické nastavenie. */
+    fun resetAll() = update(Settings(adj = autoAdj))
+
+    private suspend fun clean(newPhoto: Boolean) {
         val src = original ?: return
-        if (debounce > 0) delay(debounce)
         busy = true
         val s = settings
-        val (bmp, rep) = withContext(Dispatchers.Default) { Processor.process(src, s) }
-        processed = bmp; report = rep
+        val (p, rep, auto) = withContext(Dispatchers.Default) {
+            val (p, rep) = Processor.clean(src, s)
+            Triple(p, rep, Tone.auto(p.r, p.g, p.b, p.w, p.h))
+        }
+        planes = p; report = rep
+        if (newPhoto) {
+            autoAdj = auto
+            if (settings.autoTone) settings = settings.copy(adj = auto)
+        }
+        tick.value++
         busy = false
     }
 
@@ -88,11 +129,14 @@ class PhotoViewModel(app: Application) : AndroidViewModel(app) {
         if (progress != null) return
         val list = if (all) uris else listOfNotNull(uris.getOrNull(index))
         val s = settings
+        val cur = uris.getOrNull(index)
+        // ručné zmeny oproti automatike sa prenesú aj na ostatné fotky
+        val delta = s.adj - autoAdj
         viewModelScope.launch {
             val saved = ArrayList<Uri>()
             for ((k, u) in list.withIndex()) {
                 progress = if (list.size > 1) "Ukladám ${k + 1}/${list.size}…" else "Ukladám v plnom rozlíšení…"
-                val res = withContext(Dispatchers.Default) { runCatching { processFull(u, s) } }
+                val res = withContext(Dispatchers.Default) { runCatching { processFull(u, s, if (u == cur) null else delta) } }
                 res.getOrNull()?.let { saved.add(it) } ?: run { message = "Chyba: ${res.exceptionOrNull()?.message}" }
             }
             progress = null
@@ -103,13 +147,21 @@ class PhotoViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    private fun processFull(u: Uri, s: Settings): Uri {
+    /** [delta] null = presne aktuálne nastavenie, inak automatika fotky + delta. */
+    private fun processFull(u: Uri, s: Settings, delta: Adjust?): Uri {
         var limit = FULL_PIXELS
         while (true) {
             try {
                 val src = decode(u, limit)
-                val (out, _) = Processor.process(src, s)
+                val (p, _) = Processor.clean(src, s)
                 src.recycle()
+                val a = when {
+                    delta == null -> s.adj
+                    s.autoTone -> (Tone.auto(p.r, p.g, p.b, p.w, p.h) + delta).clamped()
+                    else -> s.adj
+                }
+                Tone.apply(p.r, p.g, p.b, p.w, p.h, a)
+                val out = Processor.toBitmap(p)
                 val uri = writeJpeg(out, u)
                 out.recycle()
                 return uri
