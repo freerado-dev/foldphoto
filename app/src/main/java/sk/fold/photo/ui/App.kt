@@ -40,8 +40,10 @@ import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import sk.fold.photo.PhotoViewModel
+import androidx.compose.runtime.saveable.rememberSaveable
+import sk.fold.photo.dsp.Adjust
 import sk.fold.photo.dsp.Report
-import sk.fold.photo.dsp.Settings
+import kotlin.math.abs
 import kotlin.math.min
 import kotlin.math.roundToInt
 
@@ -83,7 +85,7 @@ private fun Empty(onPick: () -> Unit) {
         Spacer(Modifier.height(16.dp))
         Text("Fold Photo", fontSize = 30.sp, fontWeight = FontWeight.Bold, color = Color.White)
         Spacer(Modifier.height(8.dp))
-        Text("Automaticky odstráni šum a raster z fotiek.", color = Color(0xFFB8C2D8))
+        Text("Automaticky odstráni opar, šum a raster a doladí farby.", color = Color(0xFFB8C2D8))
         Spacer(Modifier.height(32.dp))
         Button(onClick = onPick, contentPadding = PaddingValues(horizontal = 28.dp, vertical = 14.dp)) {
             Icon(Icons.Default.PhotoLibrary, null); Spacer(Modifier.width(10.dp)); Text("Vybrať fotky", fontSize = 17.sp)
@@ -138,8 +140,20 @@ private fun Thumbs(vm: PhotoViewModel) {
 private fun Viewer(vm: PhotoViewModel, modifier: Modifier) {
     val before = vm.original
     Box(modifier.clip(RoundedCornerShape(16.dp)).background(Color(0x33000000)), contentAlignment = Alignment.Center) {
+        var hold by remember { mutableStateOf(false) }
         if (before == null) CircularProgressIndicator()
-        else Compare(before, vm.processed)
+        else Compare(before, vm.processed, hold)
+        if (before != null) {
+            Row(
+                Modifier.align(Alignment.BottomStart).padding(10.dp).clip(RoundedCornerShape(20.dp)).background(Color(0x99000000))
+                    .pointerInput(Unit) { detectTapGestures(onPress = { hold = true; tryAwaitRelease(); hold = false }) }
+                    .padding(horizontal = 14.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Icon(Icons.Default.Visibility, null, tint = Color.White, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(6.dp)); Text("Pred", color = Color.White, fontSize = 13.sp)
+            }
+        }
         if (vm.busy && before != null) {
             Row(
                 Modifier.align(Alignment.TopEnd).padding(10.dp).clip(RoundedCornerShape(20.dp)).background(Color(0x99000000)).padding(horizontal = 12.dp, vertical = 6.dp),
@@ -153,7 +167,7 @@ private fun Viewer(vm: PhotoViewModel, modifier: Modifier) {
 }
 
 @Composable
-private fun Compare(before: Bitmap, after: Bitmap?) {
+private fun Compare(before: Bitmap, after: Bitmap?, showBefore: Boolean) {
     var split by remember { mutableFloatStateOf(0.5f) }
     var scale by remember(before) { mutableFloatStateOf(1f) }
     var offset by remember(before) { mutableStateOf(Offset.Zero) }
@@ -180,7 +194,7 @@ private fun Compare(before: Bitmap, after: Bitmap?) {
             val dstOff = IntOffset(left.roundToInt(), top.roundToInt())
             val dstSize = IntSize(dw.roundToInt(), dh.roundToInt())
             val fq = if (scale > 2f) FilterQuality.None else FilterQuality.Medium
-            val sx = size.width * split
+            val sx = if (showBefore) size.width else size.width * split
             clipRect(right = sx) { drawImage(b, dstOffset = dstOff, dstSize = dstSize, filterQuality = fq) }
             clipRect(left = sx) { drawImage(a ?: b, dstOffset = dstOff, dstSize = dstSize, filterQuality = fq) }
             drawLine(Color.White, Offset(sx, 0f), Offset(sx, size.height), 2.dp.toPx())
@@ -208,26 +222,25 @@ private fun Label(t: String, m: Modifier) {
 @Composable
 private fun Controls(vm: PhotoViewModel, onPick: () -> Unit, onShare: (List<Uri>) -> Unit, modifier: Modifier) {
     val s = vm.settings
+    val a = s.adj
+    fun set(f: (Adjust) -> Adjust) = vm.setAdjust(f(vm.settings.adj))
     Column(
         modifier.clip(RoundedCornerShape(16.dp)).background(Panel).verticalScroll(rememberScrollState()).padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(6.dp)
+        verticalArrangement = Arrangement.spacedBy(4.dp)
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text("Fold Photo", fontSize = 20.sp, fontWeight = FontWeight.Bold, color = Color.White, modifier = Modifier.weight(1f))
             IconButton(onClick = onPick) { Icon(Icons.Default.PhotoLibrary, "Vybrať fotky", tint = Color.White) }
         }
         ReportCard(vm.report)
-        SliderRow("Odstránenie šumu", s.noise, 0f..2f) { vm.update(s.copy(noise = it)) }
-        SliderRow("Odstránenie rastra", s.screen, 0f..1f) { vm.update(s.copy(screen = it)) }
-        SliderRow("Zaostrenie", s.sharpen, 0f..1f) { vm.update(s.copy(sharpen = it)) }
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Text("Auto farby a kontrast", color = Color.White, modifier = Modifier.weight(1f))
-            Switch(s.autoTone, { vm.update(s.copy(autoTone = it)) })
+            Icon(Icons.Default.AutoFixHigh, null, tint = Accent); Spacer(Modifier.width(8.dp))
+            Column(Modifier.weight(1f)) {
+                Text("Automatická úprava", color = Color.White)
+                Text("Opar, kontrast, farby a pleť", color = Color(0xFF8C96AD), fontSize = 12.sp)
+            }
+            Switch(s.autoTone, { vm.setAuto(it) })
         }
-        TextButton(onClick = { vm.update(Settings()) }) {
-            Icon(Icons.Default.Restore, null); Spacer(Modifier.width(6.dp)); Text("Automatické nastavenie")
-        }
-        Spacer(Modifier.height(4.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Button(onClick = { vm.save(false) }, modifier = Modifier.weight(1f)) {
                 Icon(Icons.Default.Save, null); Spacer(Modifier.width(6.dp)); Text("Uložiť")
@@ -241,7 +254,83 @@ private fun Controls(vm: PhotoViewModel, onPick: () -> Unit, onShare: (List<Uri>
                 Icon(Icons.Default.DoneAll, null); Spacer(Modifier.width(6.dp)); Text("Uložiť všetky (${vm.uris.size})")
             }
         }
-        Text("Posuň bielu rukoväť pre porovnanie. Dvojklik / roztiahnutie prstami = zoom.", color = Color(0xFF8C96AD), fontSize = 12.sp)
+
+        Section("Svetlo", Icons.Default.WbSunny, true) {
+            Bipolar("Expozícia", a.exposure, 3f, ev = true) { v -> set { it.copy(exposure = v) } }
+            Bipolar("Kontrast", a.contrast) { v -> set { it.copy(contrast = v) } }
+            Bipolar("Svetlá", a.highlights) { v -> set { it.copy(highlights = v) } }
+            Bipolar("Tiene", a.shadows) { v -> set { it.copy(shadows = v) } }
+            Bipolar("Biele", a.whites) { v -> set { it.copy(whites = v) } }
+            Bipolar("Čierne", a.blacks) { v -> set { it.copy(blacks = v) } }
+        }
+        Section("Farba", Icons.Default.Palette, true) {
+            Bipolar("Teplota", a.temp, track = Brush.horizontalGradient(listOf(Color(0xFF5B8CFF), Color(0xFFFFC85B)))) { v -> set { it.copy(temp = v) } }
+            Bipolar("Odtieň", a.tint, track = Brush.horizontalGradient(listOf(Color(0xFF5BD46B), Color(0xFFE05BD0)))) { v -> set { it.copy(tint = v) } }
+            Bipolar("Živosť", a.vibrance) { v -> set { it.copy(vibrance = v) } }
+            Bipolar("Sýtosť", a.saturation) { v -> set { it.copy(saturation = v) } }
+        }
+        Section("Efekty", Icons.Default.AutoAwesome, false) {
+            Bipolar("Textúra", a.texture) { v -> set { it.copy(texture = v) } }
+            Bipolar("Čistota", a.clarity) { v -> set { it.copy(clarity = v) } }
+            Bipolar("Odstránenie oparu", a.dehaze) { v -> set { it.copy(dehaze = v) } }
+        }
+        Section("Detail", Icons.Default.Grain, false) {
+            SliderRow("Zaostrenie", s.sharpen, 0f..1f) { vm.update(vm.settings.copy(sharpen = it)) }
+            SliderRow("Redukcia šumu", s.noise, 0f..2f) { vm.update(vm.settings.copy(noise = it)) }
+            SliderRow("Odstránenie rastra", s.screen, 0f..1f) { vm.update(vm.settings.copy(screen = it)) }
+        }
+        Row {
+            TextButton(onClick = { vm.setAdjust(vm.autoAdj); if (!vm.settings.autoTone) vm.setAuto(true) }) {
+                Icon(Icons.Default.AutoFixHigh, null); Spacer(Modifier.width(6.dp)); Text("Auto")
+            }
+            TextButton(onClick = { vm.setAuto(false) }) {
+                Icon(Icons.Default.Restore, null); Spacer(Modifier.width(6.dp)); Text("Bez úprav")
+            }
+            TextButton(onClick = { vm.resetAll() }) { Text("Reset") }
+        }
+        Text(
+            "Posuň bielu rukoväť alebo podrž „Pred“ pre porovnanie. Dvojklik / roztiahnutie = zoom. Dvojklik na názov posuvníka ho vynuluje.",
+            color = Color(0xFF8C96AD), fontSize = 12.sp
+        )
+    }
+}
+
+@Composable
+private fun Section(title: String, icon: androidx.compose.ui.graphics.vector.ImageVector, open: Boolean, content: @Composable ColumnScope.() -> Unit) {
+    var expanded by rememberSaveable(title) { mutableStateOf(open) }
+    Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(Color(0x18000000))) {
+        Row(
+            Modifier.fillMaxWidth().clickable { expanded = !expanded }.padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Icon(icon, null, tint = Accent, modifier = Modifier.size(18.dp)); Spacer(Modifier.width(8.dp))
+            Text(title, color = Color.White, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+            Icon(if (expanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore, null, tint = Color(0xFFB8C2D8))
+        }
+        if (expanded) Column(Modifier.padding(start = 12.dp, end = 12.dp, bottom = 8.dp), content = content)
+    }
+}
+
+/** Posuvník so stredom v nule (ako v Lightroome). Mení sa naživo. */
+@Composable
+private fun Bipolar(label: String, value: Float, max: Float = 100f, ev: Boolean = false, track: Brush? = null, onChange: (Float) -> Unit) {
+    Column {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(label, color = Color.White, fontSize = 14.sp, modifier = Modifier.weight(1f)
+                .pointerInput(Unit) { detectTapGestures(onDoubleTap = { onChange(0f) }) })
+            val txt = if (ev) "%+.2f EV".format(value) else (if (value > 0.5f) "+" else "") + value.roundToInt()
+            Text(txt, color = if (abs(value) > 0.005f) Accent else Color(0xFF8C96AD), fontSize = 13.sp)
+        }
+        Box(contentAlignment = Alignment.Center) {
+            if (track != null) Box(Modifier.fillMaxWidth().padding(horizontal = 10.dp).height(4.dp).clip(RoundedCornerShape(2.dp)).background(track))
+            Slider(
+                value = value,
+                onValueChange = { v -> onChange(if (ev) (v * 20).roundToInt() / 20f else v.roundToInt().toFloat()) },
+                valueRange = -max..max,
+                modifier = Modifier.height(32.dp),
+                colors = if (track != null) SliderDefaults.colors(activeTrackColor = Color.Transparent, inactiveTrackColor = Color.Transparent) else SliderDefaults.colors(),
+            )
+        }
     }
 }
 

@@ -10,14 +10,35 @@ data class Settings(
     val screen: Float = 0.6f,   // 0..1
     val sharpen: Float = 0.3f,  // 0..1
     val autoTone: Boolean = true,
+    val adj: Adjust = Adjust(),
 )
+
+/** Vyčistený obraz v rovinách RGB (sRGB 0..1). */
+class Planes(val w: Int, val h: Int, val r: FloatArray, val g: FloatArray, val b: FloatArray) {
+    fun copy() = Planes(w, h, r.copyOf(), g.copyOf(), b.copyOf())
+}
 
 data class Report(val sigmaY: Float, val sigmaC: Float, val peaks: Int)
 
 object Processor {
     private const val ROWS = 64
 
-    fun process(src: Bitmap, s: Settings): Pair<Bitmap, Report> {
+    /** Celé spracovanie: čistenie + úpravy ([adj] dostane vyčistený obraz, napr. pre automatiku). */
+    fun process(src: Bitmap, s: Settings, adj: (Planes) -> Adjust): Bitmap {
+        val (p, _) = clean(src, s)
+        Tone.apply(p.r, p.g, p.b, p.w, p.h, adj(p))
+        return toBitmap(p)
+    }
+
+    /** Náhľad: úpravy na kópii vyčisteného obrazu. */
+    fun render(p: Planes, a: Adjust): Bitmap {
+        val c = p.copy()
+        Tone.apply(c.r, c.g, c.b, c.w, c.h, a)
+        return toBitmap(c)
+    }
+
+    /** Odstránenie rastra, šumu a zaostrenie. */
+    fun clean(src: Bitmap, s: Settings): Pair<Planes, Report> {
         val w = src.width; val h = src.height; val n = w * h
         var y = FloatArray(n); var cb = FloatArray(n); var cr = FloatArray(n)
         val buf = IntArray(w * ROWS)
@@ -60,62 +81,40 @@ object Processor {
             cr = Denoise.run(cr, w, h, kc, max(sc, sy * 0.5f), null, 0.05f)
         }
 
-        // 3) farby a kontrast
-        if (s.autoTone) autoTone(y, cb, cr)
+        // YCbCr → RGB 0..1 (na mieste)
+        val inv = 1f / 255f
+        val yy = y; val bb = cb; val rr = cr
+        par(n) { a, e ->
+            for (i in a until e) {
+                val l = yy[i]; val b0 = bb[i]; val r1 = rr[i]
+                val r = (l + 1.402f * r1) * inv
+                val g = (l - 0.344136f * b0 - 0.714136f * r1) * inv
+                val b = (l + 1.772f * b0) * inv
+                yy[i] = r.coerceIn(0f, 1f); bb[i] = g.coerceIn(0f, 1f); rr[i] = b.coerceIn(0f, 1f)
+            }
+        }
+        return Planes(w, h, yy, bb, rr) to Report(sy, sc, peaks)
+    }
 
+    fun toBitmap(p: Planes): Bitmap {
+        val w = p.w; val h = p.h
+        val buf = IntArray(w * ROWS)
         val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-        r0 = 0
+        var r0 = 0
         while (r0 < h) {
             val rows = min(ROWS, h - r0)
             val o = r0 * w
             for (i in 0 until w * rows) {
-                val yy = y[o + i]; val b0 = cb[o + i]; val r1 = cr[o + i]
-                val r = c8(yy + 1.402f * r1)
-                val g = c8(yy - 0.344136f * b0 - 0.714136f * r1)
-                val b = c8(yy + 1.772f * b0)
+                val r = c8(p.r[o + i] * 255f); val g = c8(p.g[o + i] * 255f); val b = c8(p.b[o + i] * 255f)
                 buf[i] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
             }
             out.setPixels(buf, 0, w, 0, r0, w, rows)
             r0 += rows
         }
-        return out to Report(sy, sc, peaks)
+        return out
     }
 
     private fun FloatArray.scaled(f: Float) = FloatArray(size) { this[it] * f }
 
     private fun c8(v: Float): Int = v.roundToInt().coerceIn(0, 255)
-
-    private fun autoTone(y: FloatArray, cb: FloatArray, cr: FloatArray) {
-        val bins = 1024
-        val hist = IntArray(bins)
-        val n = y.size
-        val step = max(1, n / 2_000_000)
-        var cnt = 0; var sb = 0.0; var sr = 0.0; var cm = 0
-        var i = 0
-        while (i < n) {
-            val v = y[i]
-            hist[((v / 256f) * bins).toInt().coerceIn(0, bins - 1)]++
-            cnt++
-            if (v > 40f && v < 220f) { sb += cb[i]; sr += cr[i]; cm++ }
-            i += step
-        }
-        fun pct(p: Float): Float {
-            val target = (cnt * p).toInt(); var acc = 0
-            for (b in 0 until bins) { acc += hist[b]; if (acc > target) return b * 256f / bins }
-            return 255f
-        }
-        val lo = min(pct(0.002f), 25f)
-        val hi = max(pct(0.998f), 215f)
-        val scale = if (hi - lo > 10f) 255f / (hi - lo) else 1f
-        val off = if (hi - lo > 10f) lo else 0f
-        val mb = if (cm > 0) (sb / cm).toFloat() * 0.35f else 0f
-        val mr = if (cm > 0) (sr / cm).toFloat() * 0.35f else 0f
-        par(n) { a, b ->
-            for (k in a until b) {
-                y[k] = (y[k] - off) * scale
-                cb[k] = (cb[k] - mb) * 1.06f
-                cr[k] = (cr[k] - mr) * 1.06f
-            }
-        }
-    }
 }
